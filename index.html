@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0b3b4a">
 <meta name="color-scheme" content="light">
 <title>帆走帖 — 風を読んでブイへ</title>
-<meta name="description" content="風向きと帆の角度を読み、風上へはタックを切ってブイを目指す帆走シミュレーション。注文8件、星、航海の棚、位6段階。">
+<meta name="description" content="風向きと帆の角度を読み、風上へはタックを切ってブイを目指す帆走シミュレーション。注文8件と今日の風、星、航海の棚、位6段階。">
 <style>
 :root{
   --sea:#0b3b4a; --sea2:#0e5064; --paper:#f6f1e3; --card:#fffdf4; --ink:#17323b;
@@ -107,9 +107,18 @@ kbd{background:#eee6cf;border:1px solid var(--line);border-bottom-width:2px;bord
         </div>
         <div class="btnrow">
           <button type="button" id="hintBtn">手がかり（星は最大2つ）</button>
+          <button type="button" id="undoBtn">1手戻す</button>
           <button type="button" id="restartBtn">出港し直す</button>
         </div>
         <p class="muted">キー操作: <kbd>←</kbd><kbd>→</kbd> 針路、<kbd>[</kbd><kbd>]</kbd> 帆、<kbd>Enter</kbd> 帆走（スライダー以外にフォーカスがあるとき）。</p>
+      </section>
+
+      <section class="card" style="margin-top:16px" aria-labelledby="dailyTitle">
+        <h2 id="dailyTitle">今日の風</h2>
+        <p class="muted" id="dailyInfo"></p>
+        <div class="btnrow">
+          <button type="button" id="dailyBtn">今日の風へ出港</button>
+        </div>
       </section>
 
       <section class="card" style="margin-top:16px" aria-labelledby="ordersTitle">
@@ -179,6 +188,65 @@ function pointOfSail(twa){
   if(twa<155)return "ブロードリーチ";
   return "ランニング（追い風）";
 }
+function suggestHeading(fromPos,order,turn){
+  const wind=windAt(order,turn);
+  const toBuoy=bearing(fromPos,order.target);
+  if(angleDiff(toBuoy,wind)>=45)return Math.round(toBuoy/5)*5%360;
+  const left=normDeg(wind-50),right=normDeg(wind+50);
+  return angleDiff(left,toBuoy)<angleDiff(right,toBuoy)?left:right;
+}
+function bestHeading(fromPos,order,turn){
+  const wind=windAt(order,turn);
+  let bestH=suggestHeading(fromPos,order,turn),bestScore=-Infinity;
+  for(let h=0;h<360;h+=5){
+    const d=stepDist(h,optimalSail(angleDiff(h,wind)),wind);
+    if(d<=0)continue;
+    const rad=h*Math.PI/180;
+    const nx=Math.max(2,Math.min(98,fromPos[0]+Math.sin(rad)*d));
+    const ny=Math.max(2,Math.min(68,fromPos[1]-Math.cos(rad)*d));
+    if(order.island&&segHitsCircle(fromPos,[nx,ny],[order.island[0],order.island[1]],order.island[2]+1))continue;
+    let score=dist(fromPos,order.target)-dist([nx,ny],order.target);
+    if(dist([nx,ny],order.target)<=4)score+=100;
+    if(score>bestScore){bestScore=score;bestH=h}
+  }
+  return bestH;
+}
+function simulatePar(order){
+  let p=[...order.start];
+  for(let t=0;t<60;t++){
+    const wind=windAt(order,t);
+    const h=bestHeading(p,order,t);
+    const d=stepDist(h,optimalSail(angleDiff(h,wind)),wind);
+    const rad=h*Math.PI/180;
+    p=[Math.max(2,Math.min(98,p[0]+Math.sin(rad)*d)),Math.max(2,Math.min(68,p[1]-Math.cos(rad)*d))];
+    if(dist(p,order.target)<=4)return t+1;
+  }
+  return 60;
+}
+function seedFrom(str){let h=2166136261;for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+function mulberry(seed){let a=seed>>>0;return function(){a=(a+0x6D2B79F5)>>>0;let t=a;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296}}
+function dailyOrder(dateStr){
+  const rnd=mulberry(seedFrom("hanso-"+dateStr));
+  const windFrom=Math.floor(rnd()*24)*15;
+  const start=[10+Math.floor(rnd()*14),14+Math.floor(rnd()*42)];
+  let target=[74+Math.floor(rnd()*16),12+Math.floor(rnd()*46)];
+  if(dist(start,target)<55)target=[88,start[1]<35?58:14];
+  const shift=rnd()<.35?(rnd()<.5?15:-15):0;
+  const o={id:"daily",name:"今日の風（"+dateStr+"）",desc:"日付で決まる今日だけの風とブイ。1日1航海が連続記録になります。",
+    windFrom,start,target,par:0,unlockAt:0,isDaily:true,date:dateStr};
+  if(shift)o.shift=shift;
+  o.par=simulatePar(o)+2;
+  return o;
+}
+function prevDateStr(dateStr){
+  const d=new Date(dateStr+"T00:00:00Z"); d.setUTCDate(d.getUTCDate()-1);
+  return d.toISOString().slice(0,10);
+}
+function nextStreak(daily,today){
+  if(!daily||!daily.date)return 1;
+  if(daily.date===today)return daily.streak;
+  return daily.date===prevDateStr(today)?daily.streak+1:1;
+}
 function sanitize(raw){
   const out={records:{}};
   if(!raw||typeof raw!=="object")return out;
@@ -195,6 +263,16 @@ function sanitize(raw){
       }
     }
   }
+  const dy=raw.daily;
+  if(dy&&typeof dy==="object"&&typeof dy.date==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(dy.date)){
+    out.daily={
+      date:dy.date,
+      turns:Math.max(1,Math.min(999,Math.floor(Number.isFinite(dy.turns)?dy.turns:1))),
+      tacks:Math.max(0,Math.min(999,Math.floor(Number.isFinite(dy.tacks)?dy.tacks:0))),
+      streak:Math.max(1,Math.min(9999,Math.floor(Number.isFinite(dy.streak)?dy.streak:1))),
+      total:Math.max(1,Math.min(9999,Math.floor(Number.isFinite(dy.total)?dy.total:1)))
+    };
+  }
   return out;
 }
 /*LOGIC-END*/
@@ -204,7 +282,8 @@ let state=sanitize(null);
 try{state=sanitize(JSON.parse(localStorage.getItem(KEY)||"null"))}catch(e){state=sanitize(null)}
 function save(){try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){toast("保存できませんでした（ブラウザの保存領域を確認してください）")}}
 
-let cur=ORDERS[0], pos=[...cur.start], turn=0, tacks=0, lastSide=0, hintUsed=false, trail=[[...pos]], finished=false;
+let cur=ORDERS[0], pos=[...cur.start], turn=0, tacks=0, lastSide=0, hintUsed=false, trail=[[...pos]], finished=false, history=[];
+function todayStr(){return new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date())}
 const $=id=>document.getElementById(id);
 const headingEl=$("heading"), sailEl=$("sail");
 let toastTimer=0;
@@ -215,10 +294,20 @@ function unlocked(o){return solvedCount()>=o.unlockAt}
 function compass(deg){const names=["北","北北東","北東","東北東","東","東南東","南東","南南東","南","南南西","南西","西南西","西","西北西","北西","北北西"];return names[Math.round(normDeg(deg)/22.5)%16]}
 
 function startOrder(o){
-  cur=o; pos=[...o.start]; turn=0; tacks=0; lastSide=0; hintUsed=false; trail=[[...pos]]; finished=false;
+  cur=o; pos=[...o.start]; turn=0; tacks=0; lastSide=0; hintUsed=false; trail=[[...pos]]; finished=false; history=[];
   headingEl.value=String(Math.round(bearing(pos,o.target)/5)*5%360);
   sailEl.value="45";
   render();
+}
+function renderDaily(){
+  const today=todayStr();
+  const o=dailyOrder(today);
+  const dy=state.daily;
+  const doneToday=dy&&dy.date===today;
+  $("dailyInfo").textContent=today+"の風は"+compass(o.windFrom)+"（"+o.windFrom+"°）から"+(o.shift?"、3手ごとに変わります":"")+"。目安"+o.par+"手。"+
+    (doneToday?"今日は"+dy.turns+"手・タック"+dy.tacks+"回で到着済み（連続"+dy.streak+"日・通算"+dy.total+"日）。もう一度は練習航海です。":
+     dy?"連続記録は"+dy.streak+"日（通算"+dy.total+"日）。今日終えると"+nextStreak(dy,today)+"日連続になります。":"まだ今日の航海はありません。終えると連続記録が始まります。");
+  $("dailyBtn").textContent=cur.isDaily?"今日の風に出港中":"今日の風へ出港";
 }
 function renderOrders(){
   const box=$("orders"); box.innerHTML="";
@@ -306,17 +395,28 @@ function render(){
   const kn=speedKnots(heading,sail,wind);
   $("headingVal").textContent=heading+"°（"+compass(heading)+"）";
   $("sailVal").textContent=sail+"°";
-  $("orderInfo").textContent=cur.name+"："+cur.desc+" 風は"+compass(wind)+"（"+wind+"°）から"+(cur.shift?"、3手ごとに"+(cur.shift>0?"時計回り":"反時計回り")+"に"+Math.abs(cur.shift)+"°変わります":"")+"。";
+  let forecast="";
+  if(cur.shift){
+    const boundary=(Math.floor(turn/3)+1)*3;
+    const nw=windAt(cur,boundary);
+    forecast="予報：あと"+(boundary-turn)+"手で風は"+compass(nw)+"（"+nw+"°）へ。";
+  }
+  $("orderInfo").textContent=cur.name+"："+cur.desc+" 風は"+compass(wind)+"（"+wind+"°）から"+(cur.shift?"、3手ごとに"+(cur.shift>0?"時計回り":"反時計回り")+"に"+Math.abs(cur.shift)+"°変わります":"")+"。"+forecast;
   const opt=optimalSail(twa);
+  const trimDiff=sail-opt;
   $("trimHint").textContent=twa<40?"風の目の中です。針路を40°以上風から外してください。":
-    "この角度の帆の目安は約"+opt+"°（いま"+sail+"°、効率"+Math.round(trimEff(sail,twa)*100)+"%）。";
+    Math.abs(trimDiff)<=5?"帆の開きはちょうどよいところです。":
+    trimDiff>5?"帆を開きすぎています。シートを引いて閉じ気味に。":
+    "帆を閉じすぎています。シートを緩めて開き気味に。";
   const remain=Math.round(dist(pos,cur.target));
   $("status").innerHTML=finished?
     "<b>到着しました。</b> "+turn+"手・タック"+tacks+"回。次の注文を選ぶか、もう一度出港できます。":
     "<b>"+turn+"手目</b>・タック"+tacks+"回 ／ ブイまで約"+remain+"（方位"+Math.round(bearing(pos,cur.target))+"°） ／ "+
-    pointOfSail(twa)+" ／ 速さ約"+kn.toFixed(1)+"ノット"+
+    pointOfSail(twa)+" ／ 速さ約"+kn.toFixed(1)+"ノット（ブイへ近づく速さ約"+(kn*Math.cos(angleDiff(heading,bearing(pos,cur.target))*Math.PI/180)).toFixed(1)+"）"+
     (twa<40?' ／ <span class="warn">風の目で進めません</span>':"");
   $("advance").disabled=finished;
+  $("undoBtn").disabled=finished||!history.length;
+  renderDaily();
   $("rankPill").textContent="位："+rankFor(totalStars());
   $("starPill").textContent="星 "+totalStars()+" / 24";
   $("donePill").textContent="航海 "+solvedCount()+" / 8";
@@ -324,6 +424,8 @@ function render(){
 }
 function advance(){
   if(finished)return;
+  history.push({pos:[...pos],turn,tacks,lastSide,trail:trail.map(p=>[...p])});
+  if(history.length>80)history.shift();
   const wind=windAt(cur,turn);
   const heading=+headingEl.value, sail=+sailEl.value;
   const twa=angleDiff(heading,wind);
@@ -343,11 +445,23 @@ function advance(){
   if(dist(pos,cur.target)<=4){
     finished=true;
     const st=starsFor(turn,cur.par,hintUsed);
-    const prev=state.records[cur.id];
-    if(!prev||st>prev.stars||(st===prev.stars&&turn<prev.turns)){
-      state.records[cur.id]={turns:turn,stars:st,tacks:tacks}; save();
+    if(cur.isDaily){
+      const today=todayStr();
+      if(state.daily&&state.daily.date===today){
+        toast("ブイに到着！ 練習航海 "+turn+"手（今日の記録は"+state.daily.turns+"手のまま）。");
+      }else{
+        const streak=nextStreak(state.daily,today);
+        const total=(state.daily?state.daily.total:0)+1;
+        state.daily={date:today,turns:turn,tacks:tacks,streak:streak,total:total}; save();
+        toast("ブイに到着！ "+turn+"手・連続"+streak+"日になりました。");
+      }
+    }else{
+      const prev=state.records[cur.id];
+      if(!prev||st>prev.stars||(st===prev.stars&&turn<prev.turns)){
+        state.records[cur.id]={turns:turn,stars:st,tacks:tacks}; save();
+      }
+      toast("ブイに到着！ "+turn+"手・"+"★".repeat(st)+(hintUsed?"（手がかり使用）":""));
     }
-    toast("ブイに到着！ "+turn+"手・"+"★".repeat(st)+(hintUsed?"（手がかり使用）":""));
   }else if(twa<40){
     toast("風の目で帆がはためき、ほとんど進みませんでした。");
   }
@@ -360,16 +474,16 @@ document.querySelectorAll("[data-turn]").forEach(b=>b.addEventListener("click",(
 }));
 $("advance").addEventListener("click",advance);
 $("restartBtn").addEventListener("click",()=>startOrder(cur));
+$("undoBtn").addEventListener("click",()=>{
+  const h=history.pop(); if(!h||finished)return;
+  pos=h.pos; turn=h.turn; tacks=h.tacks; lastSide=h.lastSide; trail=h.trail;
+  toast("1手戻しました。"); render();
+});
+$("dailyBtn").addEventListener("click",()=>startOrder(dailyOrder(todayStr())));
 $("hintBtn").addEventListener("click",()=>{
   hintUsed=true;
   const wind=windAt(cur,turn);
-  const toBuoy=bearing(pos,cur.target);
-  let suggest;
-  if(angleDiff(toBuoy,wind)>=45)suggest=Math.round(toBuoy/5)*5%360;
-  else{
-    const left=normDeg(wind-50),right=normDeg(wind+50);
-    suggest=angleDiff(left,toBuoy)<angleDiff(right,toBuoy)?left:right;
-  }
+  const suggest=bestHeading(pos,cur,turn);
   headingEl.value=String(suggest);
   sailEl.value=String(optimalSail(angleDiff(suggest,wind)));
   toast("手がかり：針路"+suggest+"°・帆"+sailEl.value+"°を勧めます（この航海の星は最大2つ）。");
@@ -378,6 +492,7 @@ $("hintBtn").addEventListener("click",()=>{
 $("copyBtn").addEventListener("click",async()=>{
   const lines=["帆走帖の記録（位："+rankFor(totalStars())+"、星"+totalStars()+"/24）"];
   for(const o of ORDERS){const r=state.records[o.id];lines.push(o.name+"："+(r?r.turns+"手・タック"+r.tacks+"回・"+"★".repeat(r.stars):"未航海"))}
+  if(state.daily)lines.push("今日の風：連続"+state.daily.streak+"日・通算"+state.daily.total+"日（直近 "+state.daily.date+" "+state.daily.turns+"手）");
   try{await navigator.clipboard.writeText(lines.join("\n"));toast("記録をコピーしました。")}
   catch(e){toast("コピーできませんでした。ブラウザの許可を確認してください。")}
 });
